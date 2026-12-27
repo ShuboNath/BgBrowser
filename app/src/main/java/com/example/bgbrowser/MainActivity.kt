@@ -219,7 +219,10 @@ class MainActivity : Activity() {
             "-headers", headers,
             "-i", url, "-c", "copy", temp.absolutePath)
         toast("Downloading stream. Keep the app open.")
+        prefs.edit().putBoolean("converting", true).commit()
+        try {
         FFmpegKit.executeWithArgumentsAsync(args) { session ->
+            prefs.edit().putBoolean("converting", false).apply()
             var message = "Stream download failed"
             if (ReturnCode.isSuccess(session.returnCode)) {
                 message = try { publish(temp, name); "Saved: $name" }
@@ -231,6 +234,31 @@ class MainActivity : Activity() {
             }
             runOnUiThread { toast(message) }
         }
+        } catch (e: Throwable) {
+            temp.delete()
+            prefs.edit().putBoolean("converting", false).apply()
+            report("FFmpeg could not start:\n" + e.stackTraceToString())
+        }
+    }
+
+    private fun report(text: String) {
+        AlertDialog.Builder(this).setTitle("Error report")
+            .setMessage(text.take(1500)).setPositiveButton("OK", null).show()
+    }
+
+    // Keep the last crash so it can be shown on the next launch
+    private fun showLastCrash() {
+        val old = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            prefs.edit().putString("crash", e.stackTraceToString()).commit()
+            old?.uncaughtException(thread, e)
+        }
+        val crash = prefs.getString("crash", null)
+        val converting = prefs.getBoolean("converting", false)
+        prefs.edit().remove("crash").remove("converting").apply()
+        if (crash != null) report(crash)
+        else if (converting) report("The app closed during a stream download without a Java error. " +
+            "This suggests a crash inside FFmpeg's native code.")
     }
 
     private fun publish(file: File, name: String) {
@@ -281,6 +309,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        showLastCrash()
         val holder = FrameLayout(this)
         val address = EditText(this).apply {
             hint = "Search or type address"
