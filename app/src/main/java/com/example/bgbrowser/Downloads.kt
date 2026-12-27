@@ -10,8 +10,9 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.format.DateFormat
-import android.widget.ArrayAdapter
-import android.widget.ListView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.content.res.ColorStateList
 import android.widget.Toast
 import com.arthenica.ffmpegkit.FFmpegKit
 import org.json.JSONObject
@@ -53,7 +54,7 @@ object Jobs {
     fun remove(c: Context, name: String) = store(c).edit().remove(name).apply()
 }
 
-private class Row(val time: Long, val text: String, val tap: () -> Unit)
+private class Row(val time: Long, val name: String, val status: String, val tap: () -> Unit)
 
 private fun Activity.open(uri: Uri) {
     try {
@@ -73,8 +74,6 @@ private fun Activity.confirm(question: String, action: () -> Unit) {
 private fun Activity.rows(): List<Row> {
     val manager = getSystemService(DownloadManager::class.java)
     val rows = mutableListOf<Row>()
-    fun line(name: String, status: String, time: Long) =
-        "$name\n$status\n" + DateFormat.format("MMM d, yyyy  h:mm a", time)
 
     manager.query(DownloadManager.Query()).use { c ->
         fun long(col: String) = c.getLong(c.getColumnIndexOrThrow(col))
@@ -93,7 +92,7 @@ private fun Activity.rows(): List<Row> {
                 DownloadManager.STATUS_PENDING -> "Waiting to start"
                 else -> "Failed"
             }
-            rows.add(Row(time, line(name, status, time)) {
+            rows.add(Row(time, name, status) {
                 when (state) {
                     DownloadManager.STATUS_SUCCESSFUL -> manager.getUriForDownloadedFile(id)?.let { open(it) }
                     DownloadManager.STATUS_FAILED -> confirm("Remove from list?") { manager.remove(id) }
@@ -109,7 +108,7 @@ private fun Activity.rows(): List<Row> {
         if (state == "Downloading" && !Jobs.running.containsKey(name)) state = "Stopped before finishing"
         val detail = job.optString("detail")
         val status = if (detail.isEmpty()) state else "$state · $detail"
-        rows.add(Row(time, line(name, status, time)) {
+        rows.add(Row(time, name, status) {
             val uri = job.optString("uri")
             val session = Jobs.running[name]
             when {
@@ -125,32 +124,46 @@ private fun Activity.rows(): List<Row> {
         val name = it.substringAfter('|')
         if (!getSharedPreferences("jobs", Context.MODE_PRIVATE).contains(name)) {
             val time = name.substringAfterLast('-').substringBefore('.').toLongOrNull() ?: 0L
-            rows.add(Row(time, line(name, "Completed", time)) { open(Uri.parse(it.substringBefore('|'))) })
+            rows.add(Row(time, name, "Completed") { open(Uri.parse(it.substringBefore('|'))) })
         }
     }
     return rows.sortedByDescending { it.time }
 }
 
 fun Activity.showDownloadList() {
-    var rows = emptyList<Row>()
-    val adapter = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1)
-    val list = ListView(this)
-    list.adapter = adapter
-    list.setOnItemClickListener { _, _, i, _ -> rows.getOrNull(i)?.tap?.invoke() }
-    val handler = Handler(Looper.getMainLooper())
-    val refresh = object : Runnable {
-        override fun run() {
-            rows = rows()
-            adapter.setNotifyOnChange(false)
-            adapter.clear()
-            adapter.addAll(if (rows.isEmpty()) listOf("No downloads yet") else rows.map { it.text })
-            adapter.notifyDataSetChanged()
-            handler.postDelayed(this, 1000)
+    sheet("Downloads") { dialog, panel ->
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panel.add(list, 4)
+        panel.add(action("Close") { dialog.dismiss() }, 14)
+        val handler = Handler(Looper.getMainLooper())
+        val refresh = object : Runnable {
+            override fun run() {
+                list.removeAllViews()
+                val all = rows()
+                if (all.isEmpty()) list.add(label("No downloads yet", 14f, faded()), 12)
+                all.forEach { row ->
+                    val card = LinearLayout(this@showDownloadList).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = rounded(cardColor())
+                        setPadding(dp(14), dp(12), dp(14), dp(12))
+                        setOnClickListener { row.tap() }
+                    }
+                    card.add(label(row.name).apply { maxLines = 2 }, 0)
+                    card.add(label(row.status, 13f, ACCENT), 4)
+                    val percent = Regex("(\\d+)%").find(row.status)?.groupValues?.get(1)?.toInt()
+                    if (percent != null && !row.status.startsWith("Completed")) {
+                        val bar = ProgressBar(this@showDownloadList, null, android.R.attr.progressBarStyleHorizontal)
+                        bar.progress = percent
+                        bar.progressTintList = ColorStateList.valueOf(ACCENT)
+                        card.add(bar, 6)
+                    }
+                    card.add(label(DateFormat.format("MMM d, yyyy  h:mm a", row.time), 12f, faded()), 4)
+                    list.add(card, 10)
+                }
+                handler.postDelayed(this, 1000)
+            }
         }
+        dialog.setOnDismissListener { handler.removeCallbacks(refresh) }
+        refresh.run()
     }
-    AlertDialog.Builder(this).setTitle("My downloads").setView(list)
-        .setPositiveButton("Close", null)
-        .setOnDismissListener { handler.removeCallbacks(refresh) }
-        .show()
-    refresh.run()
 }

@@ -116,32 +116,31 @@ class MainActivity : Activity() {
         }
     }
 
-    // URL box, preview window and video list on one screen
+    // URL box, preview window and video list on one panel
     private fun downloadScreen(found: Map<String, String>, page: String?) {
-        val dp = resources.displayMetrics.density
-        val urls = found.keys.toList()
         var chosen: String? = null
-        val input = EditText(this).apply {
-            hint = "Paste a video file or stream address"
-            setSingleLine()
-        }
         val player = VideoView(this)
-        val info = TextView(this).apply {
-            text = if (urls.isEmpty()) "No videos detected on this page" else "Tap a video to preview it"
-            setPadding(0, 8, 0, 8)
+        val info = label(if (found.isEmpty()) "No videos detected on this page" else "Tap a video to preview it", 13f, faded())
+        val input = EditText(this).apply {
+            hint = "Paste a video or stream address"
+            setSingleLine()
+            textSize = 14f
+            setTextColor(ink())
+            setHintTextColor(faded())
+            background = rounded(cardColor(), 24)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
         }
         fun select(url: String) {
             val uri = Uri.parse(url)
             if (uri.scheme != "https" || !isMediaUrl(url) || isYouTube(url) || isBlocked(uri.host))
                 return toast("This address can't be downloaded. Use a direct https video address or HLS/DASH stream.")
             chosen = url
+            player.stopPlayback()
             if (dashMark.containsMatchIn(url)) {
                 info.text = "DASH stream: no preview. It will be saved as MP4."
-                player.stopPlayback()
                 return
             }
             info.text = "Loading preview…"
-            player.stopPlayback()
             player.setVideoURI(uri, mapOf(
                 "Referer" to (page ?: ""),
                 "Cookie" to (CookieManager.getInstance().getCookie(url) ?: ""),
@@ -153,37 +152,25 @@ class MainActivity : Activity() {
             it.start()
         }
         player.setOnErrorListener { _, _, _ -> info.text = "Preview not available for this video"; true }
-
-        val frame = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-            addView(player, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
-        }
-        val list = ListView(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_list_item_1, found.values.toList())
-            setOnItemClickListener { _, _, i, _ -> select(urls[i]) }
-        }
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((16 * dp).toInt(), 0, (16 * dp).toInt(), 0)
-            addView(input)
-            addView(Button(context).apply {
-                text = "Preview this address"
-                setOnClickListener { select(input.text.toString().trim()) }
-            })
-            addView(frame, LinearLayout.LayoutParams(-1, (180 * dp).toInt()))
-            addView(info)
-            addView(list, LinearLayout.LayoutParams(-1, (160 * dp).toInt()))
-        }
         web.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause()})", null)
-        AlertDialog.Builder(this).setTitle("Download video").setView(ScrollView(this).apply { addView(panel) })
-            .setPositiveButton("Download") { _, _ ->
-                val url = chosen
-                if (url == null) toast("Choose a video first") else download(url, page)
+
+        sheet("Download video") { dialog, panel ->
+            panel.add(input, 14)
+            panel.add(action("Preview this address") { select(input.text.toString().trim()) })
+            val frame = FrameLayout(this).apply {
+                setBackgroundColor(Color.BLACK)
+                addView(player, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             }
-            .setNegativeButton("Close", null)
-            .setNeutralButton("My downloads") { _, _ -> showDownloads() }
-            .setOnDismissListener { player.stopPlayback() }
-            .show()
+            panel.addView(frame, LinearLayout.LayoutParams(-1, dp(180)).apply { topMargin = dp(12) })
+            panel.add(info, 8)
+            found.forEach { (url, name) -> panel.add(action(name) { select(url) }, 8) }
+            panel.add(action("Download", true) {
+                val url = chosen
+                if (url == null) toast("Choose a video first") else { dialog.dismiss(); download(url, page) }
+            }, 16)
+            panel.add(action("My downloads") { showDownloads() }, 8)
+            dialog.setOnDismissListener { player.stopPlayback() }
+        }
     }
 
     private fun download(url: String, page: String?) {
@@ -353,58 +340,66 @@ class MainActivity : Activity() {
         val pill = GradientDrawable().apply { cornerRadius = 60f }
         address.background = pill
         address.textSize = 15f
-        address.setPadding(36, 20, 36, 20)
+        address.setPadding(dp(18), 0, dp(18), 0)
         address.inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
 
         var dark = prefs.getBoolean("dark", true)
         lateinit var column: LinearLayout
-        lateinit var mode: TextView
+        lateinit var topBar: LinearLayout
+        lateinit var bottomBar: LinearLayout
+        val icons = mutableListOf<ImageView>()
         fun applyTheme() {
-            val back = if (dark) Color.BLACK else Color.WHITE
-            column.setBackgroundColor(back)
-            tabs.forEach { it.setBackgroundColor(back) }
-            pill.setColor(if (dark) Color.parseColor("#1C2233") else Color.WHITE)
-            address.setTextColor(if (dark) Color.WHITE else Color.BLACK)
-            address.setHintTextColor(Color.GRAY)
+            column.setBackgroundColor(surface())
+            topBar.setBackgroundColor(surface())
+            bottomBar.setBackgroundColor(surface())
+            tabs.forEach { it.setBackgroundColor(surface()) }
+            pill.setColor(cardColor())
+            address.setTextColor(ink())
+            address.setHintTextColor(faded())
+            icons.forEach { it.setColorFilter(ink()) }
+            tabButton.setTextColor(ink())
+            tabButton.background = rounded(Color.TRANSPARENT, 6).apply { setStroke(dp(2), ink()) }
             if (android.os.Build.VERSION.SDK_INT >= 29)
                 tabs.forEach { it.settings.forceDark = if (dark) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF }
         }
-        mode = button("⚙") {
-            val style = if (dark) android.R.style.Theme_DeviceDefault_Dialog_Alert
-                else android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
-            val ctx = android.view.ContextThemeWrapper(this, style)
-            val darkSwitch = Switch(ctx).apply { text = "Dark mode"; isChecked = dark; setPadding(60, 40, 60, 20) }
-            val adSwitch = Switch(ctx).apply {
-                text = "Block ads and malware sites"
-                isChecked = prefs.getBoolean("adblock", true)
-                setPadding(60, 20, 60, 20)
-            }
-            darkSwitch.setOnCheckedChangeListener { _, on ->
-                dark = on
-                prefs.edit().putBoolean("dark", on).apply()
-                applyTheme()
-            }
-            adSwitch.setOnCheckedChangeListener { _, on ->
-                prefs.edit().putBoolean("adblock", on).apply()
-                web.reload()
-            }
-            val panel = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(darkSwitch)
-                addView(adSwitch)
-                addView(Button(ctx).apply { text = "My downloads"; setOnClickListener { showDownloads() } })
-                addView(Button(ctx).apply {
-                    text = "Clear browsing data"
-                    setOnClickListener {
-                        CookieManager.getInstance().removeAllCookies(null)
-                        WebStorage.getInstance().deleteAllData()
-                        tabs.forEach { it.clearCache(true); it.clearHistory() }
-                        Toast.makeText(context, "Browsing data cleared", Toast.LENGTH_SHORT).show()
-                    }
+        fun icon(res: Int, name: String, onTap: () -> Unit) = ImageView(this).apply {
+            setImageResource(res)
+            contentDescription = name
+            scaleType = ImageView.ScaleType.CENTER
+            setOnClickListener { onTap() }
+            icons.add(this)
+        }
+        fun showSettings() {
+            sheet("Settings") { dialog, panel ->
+                fun toggle(name: String, on: Boolean, change: (Boolean) -> Unit) = Switch(this).apply {
+                    text = name
+                    isChecked = on
+                    textSize = 15f
+                    setTextColor(ink())
+                    background = rounded(cardColor())
+                    setPadding(dp(16), dp(14), dp(16), dp(14))
+                    setOnCheckedChangeListener { _, value -> change(value) }
+                }
+                panel.add(toggle("Dark mode", dark) {
+                    dark = it
+                    prefs.edit().putBoolean("dark", it).apply()
+                    applyTheme()
+                    dialog.dismiss()
+                    showSettings()
+                }, 14)
+                panel.add(toggle("Block ads and malware sites", prefs.getBoolean("adblock", true)) {
+                    prefs.edit().putBoolean("adblock", it).apply()
+                    web.reload()
                 })
+                panel.add(action("My downloads") { showDownloads() })
+                panel.add(action("Clear browsing data") {
+                    CookieManager.getInstance().removeAllCookies(null)
+                    WebStorage.getInstance().deleteAllData()
+                    tabs.forEach { it.clearCache(true); it.clearHistory() }
+                    toast("Browsing data cleared")
+                })
+                panel.add(action("Done", true) { dialog.dismiss() }, 16)
             }
-            android.app.AlertDialog.Builder(ctx).setTitle("Settings").setView(panel)
-                .setPositiveButton("Done", null).show()
         }
         fun show(tab: WebView) {
             web = tab
@@ -415,7 +410,7 @@ class MainActivity : Activity() {
             if (saved != null && started.add(tab)) tab.loadUrl(saved)
             address.setText(tab.url ?: saved ?: "")
             progress.visibility = View.INVISIBLE
-            tabButton.text = "▢${tabs.size}"
+            tabButton.text = "${tabs.size}"
         }
         fun newTab(saved: String? = null) {
             val tab = BackgroundWebView(this)
@@ -485,41 +480,75 @@ class MainActivity : Activity() {
             }
             applyTheme()
         }
-        fun closeTab() {
-            val old = web
+        fun closeTab(old: WebView) {
+            val current = web
             val i = tabs.indexOf(old)
             tabs.remove(old)
             holder.removeView(old)
             seen.remove(old)
+            started.remove(old)
             old.destroy()
-            if (tabs.isEmpty()) newTab() else show(tabs[maxOf(0, i - 1)])
+            if (tabs.isEmpty()) newTab() else if (old == current) show(tabs[maxOf(0, i - 1)])
+            else show(current)
             saveSession()
         }
-        tabButton = button("▢") {
-            val names = tabs.map { (if (it == web) "● " else "") + (it.title?.takeIf { t -> t.isNotEmpty() } ?: (it.tag as? String)?.let { u -> Uri.parse(u).host } ?: "New tab") }
-            android.app.AlertDialog.Builder(this).setTitle("Tabs")
-                .setItems(names.toTypedArray()) { _, i -> show(tabs[i]); saveSession() }
-                .setPositiveButton("New tab") { _, _ -> newTab() }
-                .setNegativeButton("Close current") { _, _ -> closeTab() }
-                .show()
+        fun showTabs() {
+            sheet("Tabs") { dialog, panel ->
+                tabs.forEach { tab ->
+                    val name = tab.title?.takeIf { it.isNotEmpty() }
+                        ?: (tab.tag as? String)?.let { Uri.parse(it).host } ?: "New tab"
+                    val row = LinearLayout(this).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = rounded(cardColor()).apply { if (tab == web) setStroke(dp(2), ACCENT) }
+                        setOnClickListener { show(tab); saveSession(); dialog.dismiss() }
+                    }
+                    row.addView(label(name).apply {
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(dp(16), dp(16), dp(8), dp(16))
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                    row.addView(label("✕", 18f, faded()).apply {
+                        setPadding(dp(16), dp(14), dp(16), dp(14))
+                        setOnClickListener { closeTab(tab); dialog.dismiss(); showTabs() }
+                    })
+                    panel.add(row)
+                }
+                panel.add(action("+  New tab", true) { newTab(); dialog.dismiss() }, 16)
+            }
         }
-        val bar = LinearLayout(this).apply {
+        tabButton = TextView(this).apply {
+            gravity = Gravity.CENTER
+            textSize = 13f
+            paint.isFakeBoldText = true
+            contentDescription = "Tabs"
+        }
+        topBar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(blue)
-            setPadding(8, 12, 8, 12)
-            addView(button("‹") { if (web.canGoBack()) web.goBack() })
-            addView(button("›") { if (web.canGoForward()) web.goForward() })
-            addView(address, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-            addView(button("↻") { web.reload() })
-            addView(button("⬇") { findVideos() })
-            addView(tabButton)
-            addView(mode)
+            setPadding(dp(12), dp(8), dp(4), dp(8))
+            addView(address, LinearLayout.LayoutParams(0, dp(44), 1f))
+            addView(icon(R.drawable.ic_reload, "Reload") { web.reload() }, LinearLayout.LayoutParams(dp(48), dp(44)))
         }
+        bottomBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            fun slot(v: View) = addView(FrameLayout(context).apply {
+                addView(v, FrameLayout.LayoutParams(if (v == tabButton) dp(24) else -1,
+                    if (v == tabButton) dp(24) else -1, Gravity.CENTER))
+                if (v == tabButton) setOnClickListener { showTabs() }
+            }, LinearLayout.LayoutParams(0, dp(54), 1f))
+            slot(icon(R.drawable.ic_back, "Back") { if (web.canGoBack()) web.goBack() })
+            slot(icon(R.drawable.ic_forward, "Forward") { if (web.canGoForward()) web.goForward() })
+            slot(icon(R.drawable.ic_download, "Download") { findVideos() })
+            slot(tabButton)
+            slot(icon(R.drawable.ic_settings, "Settings") { showSettings() })
+        }
+        tabButton.setOnClickListener { showTabs() }
+        progress.progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
         column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(bar)
-            addView(progress, LayoutParams.MATCH_PARENT, 8)
+            addView(topBar)
+            addView(progress, LayoutParams.MATCH_PARENT, dp(3))
             addView(holder, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(bottomBar)
         }
         window.statusBarColor = blue
         window.navigationBarColor = Color.BLACK
