@@ -308,6 +308,22 @@ class MainActivity : Activity() {
 
     private fun showDownloads() = showDownloadList()
 
+    private var restoring = false
+    private val started = mutableSetOf<WebView>()
+
+    // Remember open tabs and write sign-in cookies to storage
+    private fun saveSession() {
+        if (restoring || tabs.isEmpty()) return
+        val urls = org.json.JSONArray(tabs.map { it.url ?: (it.tag as? String) ?: "https://duckduckgo.com" })
+        prefs.edit().putString("tabs", urls.toString()).putInt("current", tabs.indexOf(web)).apply()
+    }
+
+    override fun onStop() {
+        saveSession()
+        CookieManager.getInstance().flush()
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         showLastCrash()
@@ -394,11 +410,14 @@ class MainActivity : Activity() {
             web = tab
             tabs.forEach { it.visibility = if (it == tab) View.VISIBLE else View.GONE }
             address.clearFocus()
-            address.setText(tab.url ?: "")
+            // Restored tabs load only when first shown
+            val saved = tab.tag as? String
+            if (saved != null && started.add(tab)) tab.loadUrl(saved)
+            address.setText(tab.url ?: saved ?: "")
             progress.visibility = View.INVISIBLE
             tabButton.text = "▢${tabs.size}"
         }
-        fun newTab() {
+        fun newTab(saved: String? = null) {
             val tab = BackgroundWebView(this)
             CookieManager.getInstance().setAcceptThirdPartyCookies(tab, false)
         tab.settings.javaScriptEnabled = true
@@ -418,7 +437,10 @@ class MainActivity : Activity() {
                 val page = if (request.isForMainFrame) "<h2>Blocked: this site is on the ad/malware list.</h2>" else ""
                 return WebResourceResponse("text/html", "utf-8", page.byteInputStream())
             }
-            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) { if (view == web) progress.visibility = View.VISIBLE; seen.remove(view) }
+            override fun onPageFinished(view: WebView, url: String) {
+                    CookieManager.getInstance().flush()
+                }
+                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) { if (view == web) progress.visibility = View.VISIBLE; seen.remove(view) }
             // Ignore links that try to open other apps
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                 when (request.url.scheme) {
@@ -428,6 +450,7 @@ class MainActivity : Activity() {
                 }
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
                 if (view == web && !address.hasFocus()) address.setText(url)
+                    saveSession()
             }
         }
         tab.webChromeClient = object : WebChromeClient() {
@@ -452,9 +475,15 @@ class MainActivity : Activity() {
 
             tabs.add(tab)
             holder.addView(tab)
-            show(tab)
+            if (saved == null) {
+                show(tab)
+                tab.loadUrl("https://duckduckgo.com")
+                saveSession()
+            } else {
+                tab.tag = saved
+                tab.visibility = View.GONE
+            }
             applyTheme()
-            tab.loadUrl("https://duckduckgo.com")
         }
         fun closeTab() {
             val old = web
@@ -464,11 +493,12 @@ class MainActivity : Activity() {
             seen.remove(old)
             old.destroy()
             if (tabs.isEmpty()) newTab() else show(tabs[maxOf(0, i - 1)])
+            saveSession()
         }
         tabButton = button("▢") {
-            val names = tabs.map { (if (it == web) "● " else "") + (it.title ?: "New tab") }
+            val names = tabs.map { (if (it == web) "● " else "") + (it.title?.takeIf { t -> t.isNotEmpty() } ?: (it.tag as? String)?.let { u -> Uri.parse(u).host } ?: "New tab") }
             android.app.AlertDialog.Builder(this).setTitle("Tabs")
-                .setItems(names.toTypedArray()) { _, i -> show(tabs[i]) }
+                .setItems(names.toTypedArray()) { _, i -> show(tabs[i]); saveSession() }
                 .setPositiveButton("New tab") { _, _ -> newTab() }
                 .setNegativeButton("Close current") { _, _ -> closeTab() }
                 .show()
@@ -493,7 +523,14 @@ class MainActivity : Activity() {
         }
         window.statusBarColor = blue
         window.navigationBarColor = Color.BLACK
-        newTab()
+        val urls = org.json.JSONArray(prefs.getString("tabs", "[]"))
+        val last = prefs.getInt("current", 0)
+        if (urls.length() == 0) newTab() else {
+            restoring = true
+            for (i in 0 until urls.length()) newTab(urls.getString(i))
+            show(tabs[last.coerceIn(0, tabs.size - 1)])
+            restoring = false
+        }
         root = FrameLayout(this).apply { addView(column) }
         setContentView(root)
 
