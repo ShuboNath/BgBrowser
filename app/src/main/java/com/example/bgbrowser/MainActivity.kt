@@ -52,6 +52,9 @@ class MainActivity : Activity() {
 
     private lateinit var web: WebView
     private val tabs = mutableListOf<WebView>()
+    // Video files each tab has requested, including from embedded players
+    private val seen = java.util.concurrent.ConcurrentHashMap<WebView, MutableSet<String>>()
+    private val videoFile = Regex("(?i).*\\.(mp4|webm|m4v)")
     private lateinit var root: FrameLayout
     private var fullView: View? = null
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
@@ -63,18 +66,23 @@ class MainActivity : Activity() {
             .any { h == it || h.endsWith(".$it") }
     }
 
-    // Offers the plain video files that the current page exposes
+    // Offers only the main video: playing first, then longest, then largest
     private fun findVideos() {
         val page = web.url
         if (isYouTube(page)) return toast("Downloads are not supported on YouTube")
-        val js = """(function(){var out=[];
-            document.querySelectorAll('video').forEach(function(v){
-              if(v.currentSrc) out.push([v.currentSrc, v.videoHeight ? v.videoHeight+'p (playing)' : 'Playing']);
-              v.querySelectorAll('source').forEach(function(s){
-                var q=s.getAttribute('label')||s.getAttribute('size')||s.getAttribute('res');
-                out.push([s.src, q||'Source']);});});
-            document.querySelectorAll('a[href]').forEach(function(a){
-              out.push([a.href, a.textContent.trim().slice(0,30)||'Link']);});
+        val js = """(function(){
+            var all=Array.from(document.querySelectorAll('video')).filter(function(v){return v.currentSrc&&v.offsetWidth>0});
+            function score(v){return (v.paused?0:1e12)+(isFinite(v.duration)?v.duration:0)*1e6+v.offsetWidth*v.offsetHeight}
+            all.sort(function(a,b){return score(b)-score(a)});
+            var m=all[0], out=[];
+            if(m){
+              var len=isFinite(m.duration)?Math.floor(m.duration/60)+'m '+Math.floor(m.duration%60)+'s':'unknown length';
+              out.push([m.currentSrc,(m.videoHeight?m.videoHeight+'p':'Current')+' · '+len]);
+              m.querySelectorAll('source').forEach(function(s){
+                if(s.src!=m.currentSrc) out.push([s.src,(s.getAttribute('label')||s.getAttribute('size')||s.getAttribute('res')||'Other version')+' · '+len]);});
+            } else if(!document.querySelector('iframe')){
+              document.querySelectorAll('a[href]').forEach(function(a){out.push([a.href,'Link: '+a.textContent.trim().slice(0,30)])});
+            }
             return out;})()"""
         web.evaluateJavascript(js) { result ->
             val found = LinkedHashMap<String, String>()
@@ -83,15 +91,39 @@ class MainActivity : Activity() {
                 val item = list!!.getJSONArray(i)
                 val url = item.getString(0)
                 val uri = Uri.parse(url)
-                val isVideo = Regex("(?i).*\\.(mp4|webm|m4v)").matches(uri.path ?: "")
+                val isVideo = videoFile.matches(uri.path ?: "")
                 if (uri.scheme == "https" && isVideo && !isYouTube(url) && !isBlocked(uri.host))
-                    found.putIfAbsent(url, item.getString(1) + " · " + uri.lastPathSegment)
+                    found.putIfAbsent(url, item.getString(1))
             }
-            if (found.isEmpty()) toast("No downloadable video file found. Try pressing play first.")
-            else AlertDialog.Builder(this).setTitle("Choose video / quality")
-                .setItems(found.values.toTypedArray()) { _, i -> download(found.keys.elementAt(i), page) }
+            seen[web]?.toList()?.forEach { url ->
+                val uri = Uri.parse(url)
+                if (uri.scheme == "https" && !isYouTube(url))
+                    found.putIfAbsent(url, "Detected: " + uri.lastPathSegment)
+            }
+            if (found.isEmpty()) toast("The main video on this page can't be downloaded")
+            else AlertDialog.Builder(this).setTitle("Tap to preview")
+                .setItems(found.values.toTypedArray()) { _, i -> preview(found.keys.elementAt(i), page) }
                 .setNegativeButton("Cancel", null).show()
         }
+    }
+
+    private fun preview(url: String, page: String?) {
+        val player = VideoView(this)
+        player.setVideoURI(Uri.parse(url), mapOf(
+            "Referer" to (page ?: ""),
+            "Cookie" to (CookieManager.getInstance().getCookie(url) ?: ""),
+            "User-Agent" to web.settings.userAgentString))
+        player.setOnPreparedListener { it.start() }
+        val frame = FrameLayout(this).apply {
+            minimumHeight = (220 * resources.displayMetrics.density).toInt()
+            addView(player, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        }
+        web.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause()})", null)
+        AlertDialog.Builder(this).setTitle("Is this the right video?").setView(frame)
+            .setPositiveButton("Download") { _, _ -> download(url, page) }
+            .setNegativeButton("Cancel", null)
+            .setOnDismissListener { player.stopPlayback() }
+            .show()
     }
 
     private fun download(url: String, page: String?) {
@@ -226,11 +258,16 @@ class MainActivity : Activity() {
         tab.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         tab.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                if (!isBlocked(request.url.host)) return null
+                if (!isBlocked(request.url.host)) {
+                    if (videoFile.matches(request.url.path ?: ""))
+                        seen.getOrPut(view) { java.util.Collections.synchronizedSet(LinkedHashSet()) }
+                            .add(request.url.toString())
+                    return null
+                }
                 val page = if (request.isForMainFrame) "<h2>Blocked: this site is on the ad/malware list.</h2>" else ""
                 return WebResourceResponse("text/html", "utf-8", page.byteInputStream())
             }
-            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) { if (view == web) progress.visibility = View.VISIBLE }
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) { if (view == web) progress.visibility = View.VISIBLE; seen.remove(view) }
             // Ignore links that try to open other apps
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                 when (request.url.scheme) {
@@ -273,6 +310,7 @@ class MainActivity : Activity() {
             val i = tabs.indexOf(old)
             tabs.remove(old)
             holder.removeView(old)
+            seen.remove(old)
             old.destroy()
             if (tabs.isEmpty()) newTab() else show(tabs[maxOf(0, i - 1)])
         }
