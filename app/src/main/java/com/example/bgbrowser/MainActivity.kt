@@ -73,10 +73,16 @@ class MainActivity : Activity() {
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
 
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
+    private fun isYouTube(url: String?): Boolean {
+        val h = Uri.parse(url ?: "").host ?: return false
+        return listOf("youtube.com", "youtu.be", "googlevideo.com", "youtube-nocookie.com")
+            .any { h == it || h.endsWith(".$it") }
+    }
 
     // Offers only the main video: playing first, then longest, then largest
     private fun findVideos() {
         val page = web.url
+        if (isYouTube(page)) return toast("Downloads are not supported on YouTube")
         val js = """(function(){
             var all=Array.from(document.querySelectorAll('video')).filter(function(v){return v.currentSrc&&v.offsetWidth>0});
             function score(v){return (v.paused?0:1e12)+(isFinite(v.duration)?v.duration:0)*1e6+v.offsetWidth*v.offsetHeight}
@@ -98,12 +104,12 @@ class MainActivity : Activity() {
                 val item = list!!.getJSONArray(i)
                 val url = item.getString(0)
                 val uri = Uri.parse(url)
-                if (uri.scheme == "https" && isMediaUrl(url) && !isBlocked(uri.host))
+                if (uri.scheme == "https" && isMediaUrl(url) && !isYouTube(url) && !isBlocked(uri.host))
                     found.putIfAbsent(url, item.getString(1))
             }
             seen[web]?.toList()?.forEach { url ->
                 val uri = Uri.parse(url)
-                if (uri.scheme == "https")
+                if (uri.scheme == "https" && !isYouTube(url))
                     found.putIfAbsent(url, (if (isStream(url)) "Stream: " else "Detected: ") + (uri.lastPathSegment ?: "video"))
             }
             downloadScreen(found, page)
@@ -126,7 +132,7 @@ class MainActivity : Activity() {
         }
         fun select(url: String) {
             val uri = Uri.parse(url)
-            if (uri.scheme != "https" || !isMediaUrl(url) || isBlocked(uri.host))
+            if (uri.scheme != "https" || !isMediaUrl(url) || isYouTube(url) || isBlocked(uri.host))
                 return toast("This address can't be downloaded. Use a direct https video address or HLS/DASH stream.")
             chosen = url
             player.stopPlayback()
@@ -170,15 +176,17 @@ class MainActivity : Activity() {
     private fun download(url: String, page: String?) {
         val guess = URLUtil.guessFileName(url, null, null)
         val ext = if (isStream(url)) "mp4" else guess.substringAfterLast('.', "mp4")
+        val title = web.title.orEmpty().replace(Regex("[\\\\/:*?\"<>|%]"), "_").trim().take(100)
+            .ifEmpty { guess.substringBeforeLast('.') }
         val input = EditText(this).apply {
             setSingleLine()
-            setText(guess.substringBeforeLast('.'))
+            setText(title)
             setSelectAllOnFocus(true)
         }
         val dialog = AlertDialog.Builder(this).setTitle("Name this video").setView(input)
             .setPositiveButton("Download") { _, _ ->
                 val typed = input.text.toString().replace(Regex("[\\\\/:*?\"<>|%]"), "_").trim().take(100)
-                val name = (typed.ifEmpty { guess.substringBeforeLast('.') }) + "." + ext
+                val name = typed.ifEmpty { title } + "." + ext
                 if (isStream(url)) downloadStream(url, page, name) else downloadFile(url, page, name)
             }
             .setNegativeButton("Cancel", null).create()
@@ -464,6 +472,7 @@ class MainActivity : Activity() {
             tab.setOnTouchListener { v, e ->
                 fx = e.x / v.width
                 fy = e.y / v.height
+                if (e.action == android.view.MotionEvent.ACTION_DOWN && !v.hasFocus()) v.requestFocus()
                 false
             }
             fun menu(url: String, video: Boolean) {
@@ -478,7 +487,8 @@ class MainActivity : Activity() {
                                     .setPrimaryClip(android.content.ClipData.newPlainText("address", url))
                                 toast("Copied")
                             }
-                            else -> download(url, tab.url)
+                            else -> if (isYouTube(url) || isYouTube(tab.url)) toast("Downloads are not supported on YouTube")
+                                else download(url, tab.url)
                         }
                     }.show()
             }

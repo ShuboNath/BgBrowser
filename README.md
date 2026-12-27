@@ -62,7 +62,7 @@ app/src/main/
 | `isYouTube` | Excludes YouTube from downloading (its terms do not allow it) |
 | `findVideos` | Picks the main `<video>` with JavaScript, adds `seen` entries |
 | `downloadScreen` | URL box, preview, choices |
-| `download` | Asks for a name, then `downloadFile` or `downloadStream` |
+| `download` | Asks for a name (tab title by default), then `downloadFile` or `downloadStream` |
 | `downloadFile` | Android `DownloadManager` into `Movies/BG Browser Movies` |
 | `downloadStream` | FFmpeg copies the stream to app storage; `publish` moves it through MediaStore |
 | `saveSession` | Saves tab addresses and current tab; restored tabs load when first shown |
