@@ -59,8 +59,15 @@ class MainActivity : Activity() {
     private val tabs = mutableListOf<WebView>()
     // Video files each tab has requested, including from embedded players
     private val seen = java.util.concurrent.ConcurrentHashMap<WebView, MutableSet<String>>()
-    private val videoFile = Regex("(?i).*\\.(mp4|webm|m4v|m3u8|mpd)")
-    private fun isStream(url: String) = Regex("(?i).*\\.(m3u8|mpd)").matches(Uri.parse(url).path ?: "")
+    // Applied to the full address, because some streams name their format in the query
+    private val streamExt = Regex("(?i)\\.(m3u8|mpd)(?:[?#]|$)")
+    private val streamHint = Regex("(?i)[?&](format|type|mime)=[^&#]*(m3u8|mpegurl|mpd|hls(?![a-z])|dash(?![a-z]))")
+    private val mediaExt = Regex("(?i)\\.(mp4|webm|m4v)(?:[?#]|$)")
+    private val dashMark = Regex("(?i)(\\.mpd(?:[?#]|$)|[?&](format|type|mime)=[^&#]*(mpd|dash(?![a-z])))")
+
+    private fun isStream(url: String) = streamExt.containsMatchIn(url) || streamHint.containsMatchIn(url)
+    private fun isMediaUrl(url: String) = mediaExt.containsMatchIn(url) || isStream(url)
+
     private lateinit var root: FrameLayout
     private var fullView: View? = null
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
@@ -97,14 +104,13 @@ class MainActivity : Activity() {
                 val item = list!!.getJSONArray(i)
                 val url = item.getString(0)
                 val uri = Uri.parse(url)
-                val isVideo = videoFile.matches(uri.path ?: "")
-                if (uri.scheme == "https" && isVideo && !isYouTube(url) && !isBlocked(uri.host))
+                if (uri.scheme == "https" && isMediaUrl(url) && !isYouTube(url) && !isBlocked(uri.host))
                     found.putIfAbsent(url, item.getString(1))
             }
             seen[web]?.toList()?.forEach { url ->
                 val uri = Uri.parse(url)
                 if (uri.scheme == "https" && !isYouTube(url))
-                    found.putIfAbsent(url, (if (isStream(url)) "Stream: " else "Detected: ") + uri.lastPathSegment)
+                    found.putIfAbsent(url, (if (isStream(url)) "Stream: " else "Detected: ") + (uri.lastPathSegment ?: "video"))
             }
             downloadScreen(found, page)
         }
@@ -126,10 +132,10 @@ class MainActivity : Activity() {
         }
         fun select(url: String) {
             val uri = Uri.parse(url)
-            if (uri.scheme != "https" || !videoFile.matches(uri.path ?: "") || isYouTube(url) || isBlocked(uri.host))
-                return toast("This address can't be downloaded. Use a direct https MP4, WebM, M4V, M3U8 or MPD address.")
+            if (uri.scheme != "https" || !isMediaUrl(url) || isYouTube(url) || isBlocked(uri.host))
+                return toast("This address can't be downloaded. Use a direct https video address or HLS/DASH stream.")
             chosen = url
-            if (uri.path?.endsWith(".mpd", true) == true) {
+            if (dashMark.containsMatchIn(url)) {
                 info.text = "DASH stream: no preview. It will be saved as MP4."
                 player.stopPlayback()
                 return
@@ -199,12 +205,16 @@ class MainActivity : Activity() {
         val name = "$base-${System.currentTimeMillis()}.mp4"
         val temp = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), name)
         fun clean(v: String) = v.replace("\r", "").replace("\n", "")
-        val headers = "Referer: ${clean(page ?: "")}\r\n" +
+        // Some servers require an Origin that matches the Referer
+        val pageUri = Uri.parse(page ?: "")
+        val origin = if (pageUri.scheme != null && pageUri.authority != null)
+            "Origin: ${clean("${pageUri.scheme}://${pageUri.authority}")}\r\n" else ""
+        val headers = origin + "Accept: */*\r\n" + "Referer: ${clean(page ?: "")}\r\n" +
             "Cookie: ${clean(CookieManager.getInstance().getCookie(url) ?: "")}\r\n"
         // Each value is a separate argument, so a web address cannot add FFmpeg options.
         // The protocol list stops a playlist from reading files on the phone.
         val args = arrayOf(
-            "-protocol_whitelist", "https,tls,tcp,crypto",
+            "-protocol_whitelist", "https,tls,tcp,hls,crypto,data",
             "-user_agent", clean(web.settings.userAgentString),
             "-headers", headers,
             "-i", url, "-c", "copy", temp.absolutePath)
@@ -214,7 +224,11 @@ class MainActivity : Activity() {
             if (ReturnCode.isSuccess(session.returnCode)) {
                 message = try { publish(temp, name); "Saved: $name" }
                     catch (e: Exception) { "Downloaded, but kept in the app's own folder" }
-            } else temp.delete()
+            } else {
+                val log = session.allLogsAsString?.takeLast(300).orEmpty()
+                if (log.isNotBlank()) message = "Stream download failed: $log"
+                temp.delete()
+            }
             runOnUiThread { toast(message) }
         }
     }
@@ -366,7 +380,7 @@ class MainActivity : Activity() {
         tab.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 if (!isBlocked(request.url.host)) {
-                    if (videoFile.matches(request.url.path ?: ""))
+                    if (isMediaUrl(request.url.toString()))
                         seen.getOrPut(view) { java.util.Collections.synchronizedSet(LinkedHashSet()) }
                             .add(request.url.toString())
                     return null
