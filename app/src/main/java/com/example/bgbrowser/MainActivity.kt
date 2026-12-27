@@ -181,6 +181,7 @@ class MainActivity : Activity() {
                 if (url == null) toast("Choose a video first") else download(url, page)
             }
             .setNegativeButton("Close", null)
+            .setNeutralButton("My downloads") { _, _ -> showDownloads() }
             .setOnDismissListener { player.stopPlayback() }
             .show()
     }
@@ -218,24 +219,44 @@ class MainActivity : Activity() {
             "-user_agent", clean(web.settings.userAgentString),
             "-headers", headers,
             "-i", url, "-c", "copy", temp.absolutePath)
-        toast("Downloading stream. Keep the app open.")
+        toast("Download started. See My downloads for progress.")
         prefs.edit().putBoolean("converting", true).commit()
         try {
-        FFmpegKit.executeWithArgumentsAsync(args) { session ->
+        val app = applicationContext
+        Jobs.update(app, name, status = "Downloading")
+        Jobs.running[name] = 0L
+        val running = FFmpegKit.executeWithArgumentsAsync(args, { session ->
             prefs.edit().putBoolean("converting", false).apply()
-            var message = "Stream download failed"
+            val message: String
             if (ReturnCode.isSuccess(session.returnCode)) {
-                message = try { publish(temp, name); "Saved: $name" }
-                    catch (e: Exception) { "Downloaded, but kept in the app's own folder" }
+                message = try {
+                    publish(temp, name)
+                    Jobs.update(app, name, status = "Completed")
+                    "Saved: $name"
+                } catch (e: Exception) {
+                    Jobs.update(app, name, status = "Saved in the app's own folder only")
+                    "Downloaded, but kept in the app's own folder"
+                }
             } else {
-                val log = session.allLogsAsString?.takeLast(300).orEmpty()
-                if (log.isNotBlank()) message = "Stream download failed: $log"
                 temp.delete()
+                if (ReturnCode.isCancel(session.returnCode)) {
+                    Jobs.update(app, name, status = "Cancelled")
+                    message = "Download cancelled"
+                } else {
+                    Jobs.update(app, name, status = "Failed")
+                    message = "Stream download failed: " + session.allLogsAsString?.takeLast(400).orEmpty()
+                }
             }
+            Jobs.running.remove(name)
+            Jobs.duration.remove(name)
             runOnUiThread { toast(message) }
-        }
+        }, { log -> Jobs.readDuration(name, log.message) },
+           { stats -> Jobs.progress(app, name, stats.time.toDouble(), stats.size.toLong()) })
+        Jobs.running.replace(name, running.sessionId)
         } catch (e: Throwable) {
             temp.delete()
+            Jobs.running.remove(name)
+            Jobs.update(applicationContext, name, status = "Failed")
             prefs.edit().putBoolean("converting", false).apply()
             report("FFmpeg could not start:\n" + e.stackTraceToString())
         }
@@ -280,32 +301,12 @@ class MainActivity : Activity() {
         values.put(MediaStore.Video.Media.IS_PENDING, 0)
         contentResolver.update(uri, values, null, null)
         file.delete()
+        Jobs.update(applicationContext, name, uri = uri.toString())
         val saved = prefs.getStringSet("streams", emptySet())!! + "$uri|$name"
         prefs.edit().putStringSet("streams", saved).apply()
     }
 
-    private fun showDownloads() {
-        val manager = getSystemService(DownloadManager::class.java)
-        val items = mutableListOf<Pair<Uri, String>>()
-        manager.query(DownloadManager.Query().setFilterByStatus(DownloadManager.STATUS_SUCCESSFUL)).use { c ->
-            while (c.moveToNext()) {
-                val uri = manager.getUriForDownloadedFile(
-                    c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID))) ?: continue
-                items.add(uri to c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)))
-            }
-        }
-        prefs.getStringSet("streams", emptySet())!!.forEach {
-            items.add(Uri.parse(it.substringBefore('|')) to it.substringAfter('|'))
-        }
-        if (items.isEmpty()) return toast("No finished downloads yet")
-        AlertDialog.Builder(this).setTitle("My downloads")
-            .setItems(items.map { it.second }.toTypedArray()) { _, i ->
-                try {
-                    startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(items[i].first, "video/*")
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                } catch (e: android.content.ActivityNotFoundException) { toast("No video player found") }
-            }.show()
-    }
+    private fun showDownloads() = showDownloadList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
