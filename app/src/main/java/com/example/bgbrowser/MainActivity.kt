@@ -100,28 +100,70 @@ class MainActivity : Activity() {
                 if (uri.scheme == "https" && !isYouTube(url))
                     found.putIfAbsent(url, "Detected: " + uri.lastPathSegment)
             }
-            if (found.isEmpty()) toast("The main video on this page can't be downloaded")
-            else AlertDialog.Builder(this).setTitle("Tap to preview")
-                .setItems(found.values.toTypedArray()) { _, i -> preview(found.keys.elementAt(i), page) }
-                .setNegativeButton("Cancel", null).show()
+            downloadScreen(found, page)
         }
     }
 
-    private fun preview(url: String, page: String?) {
+    // URL box, preview window and video list on one screen
+    private fun downloadScreen(found: Map<String, String>, page: String?) {
+        val dp = resources.displayMetrics.density
+        val urls = found.keys.toList()
+        var chosen: String? = null
+        val input = EditText(this).apply {
+            hint = "Paste a video file address"
+            setSingleLine()
+        }
         val player = VideoView(this)
-        player.setVideoURI(Uri.parse(url), mapOf(
-            "Referer" to (page ?: ""),
-            "Cookie" to (CookieManager.getInstance().getCookie(url) ?: ""),
-            "User-Agent" to web.settings.userAgentString))
-        player.setOnPreparedListener { it.start() }
+        val info = TextView(this).apply {
+            text = if (urls.isEmpty()) "No videos detected on this page" else "Tap a video to preview it"
+            setPadding(0, 8, 0, 8)
+        }
+        fun select(url: String) {
+            val uri = Uri.parse(url)
+            if (uri.scheme != "https" || !videoFile.matches(uri.path ?: "") || isYouTube(url) || isBlocked(uri.host))
+                return toast("This address can't be downloaded. Use a direct https MP4, WebM or M4V address.")
+            chosen = url
+            info.text = "Loading preview…"
+            player.stopPlayback()
+            player.setVideoURI(uri, mapOf(
+                "Referer" to (page ?: ""),
+                "Cookie" to (CookieManager.getInstance().getCookie(url) ?: ""),
+                "User-Agent" to web.settings.userAgentString))
+        }
+        player.setOnPreparedListener {
+            val secs = it.duration / 1000
+            info.text = "Quality: ${minOf(it.videoWidth, it.videoHeight)}p · ${secs / 60}m ${secs % 60}s"
+            it.start()
+        }
+        player.setOnErrorListener { _, _, _ -> info.text = "Preview not available for this video"; true }
+
         val frame = FrameLayout(this).apply {
-            minimumHeight = (220 * resources.displayMetrics.density).toInt()
-            addView(player, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+            setBackgroundColor(Color.BLACK)
+            addView(player, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        }
+        val list = ListView(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_list_item_1, found.values.toList())
+            setOnItemClickListener { _, _, i, _ -> select(urls[i]) }
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * dp).toInt(), 0, (16 * dp).toInt(), 0)
+            addView(input)
+            addView(Button(context).apply {
+                text = "Preview this address"
+                setOnClickListener { select(input.text.toString().trim()) }
+            })
+            addView(frame, LinearLayout.LayoutParams(-1, (180 * dp).toInt()))
+            addView(info)
+            addView(list, LinearLayout.LayoutParams(-1, (160 * dp).toInt()))
         }
         web.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause()})", null)
-        AlertDialog.Builder(this).setTitle("Is this the right video?").setView(frame)
-            .setPositiveButton("Download") { _, _ -> download(url, page) }
-            .setNegativeButton("Cancel", null)
+        AlertDialog.Builder(this).setTitle("Download video").setView(ScrollView(this).apply { addView(panel) })
+            .setPositiveButton("Download") { _, _ ->
+                val url = chosen
+                if (url == null) toast("Choose a video first") else download(url, page)
+            }
+            .setNegativeButton("Close", null)
             .setOnDismissListener { player.stopPlayback() }
             .show()
     }
