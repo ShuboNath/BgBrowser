@@ -19,5 +19,5 @@ android {
 dependencies {
     // Community-maintained FFmpegKit fork (includes HTTPS support)
     implementation 'dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.7'
-    implementation 'com.arthenica:smart-exception-java9:0.2.1'
+    implementation 'com.arthenica:smart-exception-java:0.2.1'
 }
