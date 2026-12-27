@@ -1,6 +1,9 @@
 package com.example.bgbrowser
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.DownloadManager
+import android.os.Environment
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -27,6 +30,7 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("ui", MODE_PRIVATE) }
 
     private fun isBlocked(host: String?): Boolean {
+        if (!prefs.getBoolean("adblock", true)) return false
         var h = host?.lowercase() ?: return false
         while (h.contains('.')) {
             if (h in blocked) return true
@@ -47,13 +51,84 @@ class MainActivity : Activity() {
     }
 
     private lateinit var web: WebView
+    private val tabs = mutableListOf<WebView>()
     private lateinit var root: FrameLayout
     private var fullView: View? = null
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
 
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
+    private fun isYouTube(url: String?): Boolean {
+        val h = Uri.parse(url ?: "").host ?: return false
+        return listOf("youtube.com", "youtu.be", "googlevideo.com", "youtube-nocookie.com")
+            .any { h == it || h.endsWith(".$it") }
+    }
+
+    // Offers the plain video files that the current page exposes
+    private fun findVideos() {
+        val page = web.url
+        if (isYouTube(page)) return toast("Downloads are not supported on YouTube")
+        val js = """(function(){var out=[];
+            document.querySelectorAll('video').forEach(function(v){
+              if(v.currentSrc) out.push([v.currentSrc, v.videoHeight ? v.videoHeight+'p (playing)' : 'Playing']);
+              v.querySelectorAll('source').forEach(function(s){
+                var q=s.getAttribute('label')||s.getAttribute('size')||s.getAttribute('res');
+                out.push([s.src, q||'Source']);});});
+            document.querySelectorAll('a[href]').forEach(function(a){
+              out.push([a.href, a.textContent.trim().slice(0,30)||'Link']);});
+            return out;})()"""
+        web.evaluateJavascript(js) { result ->
+            val found = LinkedHashMap<String, String>()
+            val list = org.json.JSONTokener(result).nextValue() as? org.json.JSONArray
+            for (i in 0 until (list?.length() ?: 0)) {
+                val item = list!!.getJSONArray(i)
+                val url = item.getString(0)
+                val uri = Uri.parse(url)
+                val isVideo = Regex("(?i).*\\.(mp4|webm|m4v)").matches(uri.path ?: "")
+                if (uri.scheme == "https" && isVideo && !isYouTube(url) && !isBlocked(uri.host))
+                    found.putIfAbsent(url, item.getString(1) + " · " + uri.lastPathSegment)
+            }
+            if (found.isEmpty()) toast("No downloadable video file found. Try pressing play first.")
+            else AlertDialog.Builder(this).setTitle("Choose video / quality")
+                .setItems(found.values.toTypedArray()) { _, i -> download(found.keys.elementAt(i), page) }
+                .setNegativeButton("Cancel", null).show()
+        }
+    }
+
+    private fun download(url: String, page: String?) {
+        val name = URLUtil.guessFileName(url, null, null)
+        val request = DownloadManager.Request(Uri.parse(url))
+            .setTitle(name)
+            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setDestinationInExternalPublicDir(Environment.DIRECTORY_MOVIES, "BG Browser Movies/$name")
+        CookieManager.getInstance().getCookie(url)?.let { request.addRequestHeader("Cookie", it) }
+        page?.let { request.addRequestHeader("Referer", it) }
+        request.addRequestHeader("User-Agent", web.settings.userAgentString)
+        getSystemService(DownloadManager::class.java).enqueue(request)
+        toast("Download started")
+    }
+
+    private fun showDownloads() {
+        val manager = getSystemService(DownloadManager::class.java)
+        val items = mutableListOf<Pair<Long, String>>()
+        manager.query(DownloadManager.Query().setFilterByStatus(DownloadManager.STATUS_SUCCESSFUL)).use { c ->
+            while (c.moveToNext()) items.add(
+                c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID)) to
+                c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)))
+        }
+        if (items.isEmpty()) return toast("No finished downloads yet")
+        AlertDialog.Builder(this).setTitle("My downloads")
+            .setItems(items.map { it.second }.toTypedArray()) { _, i ->
+                val uri = manager.getUriForDownloadedFile(items[i].first) ?: return@setItems toast("File not found")
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/*")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                } catch (e: android.content.ActivityNotFoundException) { toast("No video player found") }
+            }.show()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        web = BackgroundWebView(this)
+        val holder = FrameLayout(this)
         val address = EditText(this).apply {
             hint = "Search or type address"
             setSingleLine()
@@ -70,10 +145,12 @@ class MainActivity : Activity() {
                 true
             }
         }
-        Thread { blocked = assets.open("blocklist.txt").bufferedReader().readLines().toHashSet() }.start()
+        Thread { blocked = assets.open("blocklist.txt").bufferedReader().readLines().toHashSet() +
+            listOf("imasdk.googleapis.com", "imrworldwide.com", "springserve.com", "spotxchange.com") }.start()
 
         val blue = getColor(R.color.deep_blue)
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        lateinit var tabButton: TextView
         val pill = GradientDrawable().apply { cornerRadius = 60f }
         address.background = pill
         address.textSize = 15f
@@ -86,69 +163,88 @@ class MainActivity : Activity() {
         fun applyTheme() {
             val back = if (dark) Color.BLACK else Color.WHITE
             column.setBackgroundColor(back)
-            web.setBackgroundColor(back)
+            tabs.forEach { it.setBackgroundColor(back) }
             pill.setColor(if (dark) Color.parseColor("#1C2233") else Color.WHITE)
             address.setTextColor(if (dark) Color.WHITE else Color.BLACK)
             address.setHintTextColor(Color.GRAY)
-            mode.text = if (dark) "☀" else "☾"
             if (android.os.Build.VERSION.SDK_INT >= 29)
-                web.settings.forceDark = if (dark) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF
+                tabs.forEach { it.settings.forceDark = if (dark) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF }
         }
-        mode = button("") {
-            dark = !dark
-            prefs.edit().putBoolean("dark", dark).apply()
-            applyTheme()
+        mode = button("⚙") {
+            val style = if (dark) android.R.style.Theme_DeviceDefault_Dialog_Alert
+                else android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
+            val ctx = android.view.ContextThemeWrapper(this, style)
+            val darkSwitch = Switch(ctx).apply { text = "Dark mode"; isChecked = dark; setPadding(60, 40, 60, 20) }
+            val adSwitch = Switch(ctx).apply {
+                text = "Block ads and malware sites"
+                isChecked = prefs.getBoolean("adblock", true)
+                setPadding(60, 20, 60, 20)
+            }
+            darkSwitch.setOnCheckedChangeListener { _, on ->
+                dark = on
+                prefs.edit().putBoolean("dark", on).apply()
+                applyTheme()
+            }
+            adSwitch.setOnCheckedChangeListener { _, on ->
+                prefs.edit().putBoolean("adblock", on).apply()
+                web.reload()
+            }
+            val panel = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(darkSwitch)
+                addView(adSwitch)
+                addView(Button(ctx).apply { text = "My downloads"; setOnClickListener { showDownloads() } })
+                addView(Button(ctx).apply {
+                    text = "Clear browsing data"
+                    setOnClickListener {
+                        CookieManager.getInstance().removeAllCookies(null)
+                        WebStorage.getInstance().deleteAllData()
+                        tabs.forEach { it.clearCache(true); it.clearHistory() }
+                        Toast.makeText(context, "Browsing data cleared", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+            android.app.AlertDialog.Builder(ctx).setTitle("Settings").setView(panel)
+                .setPositiveButton("Done", null).show()
         }
-        val bar = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(blue)
-            setPadding(8, 12, 8, 12)
-            addView(button("‹") { if (web.canGoBack()) web.goBack() })
-            addView(address, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-            addView(button("↻") { web.reload() })
-            addView(mode)
-            addView(button("✕") {
-                CookieManager.getInstance().removeAllCookies(null)
-                WebStorage.getInstance().deleteAllData()
-                web.clearCache(true)
-                web.clearHistory()
-                Toast.makeText(context, "Browsing data cleared", Toast.LENGTH_SHORT).show()
-            })
+        fun show(tab: WebView) {
+            web = tab
+            tabs.forEach { it.visibility = if (it == tab) View.VISIBLE else View.GONE }
+            address.clearFocus()
+            address.setText(tab.url ?: "")
+            progress.visibility = View.INVISIBLE
+            tabButton.text = "▢${tabs.size}"
         }
-        column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(bar)
-            addView(progress, LayoutParams.MATCH_PARENT, 8)
-            addView(web, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-        }
-        window.statusBarColor = blue
-        window.navigationBarColor = Color.BLACK
-        applyTheme()
-        root = FrameLayout(this).apply { addView(column) }
-        setContentView(root)
-
-        web.settings.javaScriptEnabled = true
-        web.settings.domStorageEnabled = true
-        web.settings.allowFileAccess = false
-        web.settings.allowContentAccess = false
-        web.settings.setGeolocationEnabled(false)
-        web.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-        web.webViewClient = object : WebViewClient() {
+        fun newTab() {
+            val tab = BackgroundWebView(this)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(tab, false)
+        tab.settings.javaScriptEnabled = true
+        tab.settings.domStorageEnabled = true
+        tab.settings.allowFileAccess = false
+        tab.settings.allowContentAccess = false
+        tab.settings.setGeolocationEnabled(false)
+        tab.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        tab.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 if (!isBlocked(request.url.host)) return null
                 val page = if (request.isForMainFrame) "<h2>Blocked: this site is on the ad/malware list.</h2>" else ""
                 return WebResourceResponse("text/html", "utf-8", page.byteInputStream())
             }
-            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) { progress.visibility = View.VISIBLE }
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) { if (view == web) progress.visibility = View.VISIBLE }
             // Ignore links that try to open other apps
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
-                request.url.scheme !in listOf("http", "https")
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                when (request.url.scheme) {
+                    "https" -> false
+                    "http" -> { view.loadUrl(request.url.buildUpon().scheme("https").build().toString()); true }
+                    else -> true
+                }
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
-                if (!address.hasFocus()) address.setText(url)
+                if (view == web && !address.hasFocus()) address.setText(url)
             }
         }
-        web.webChromeClient = object : WebChromeClient() {
+        tab.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, value: Int) {
+                if (view != web) return
                 progress.progress = value
                 progress.visibility = if (value < 100) View.VISIBLE else View.INVISIBLE
             }
@@ -165,7 +261,52 @@ class MainActivity : Activity() {
                 window.decorView.systemUiVisibility = 0
             }
         }
-        web.loadUrl("https://duckduckgo.com")
+
+            tabs.add(tab)
+            holder.addView(tab)
+            show(tab)
+            applyTheme()
+            tab.loadUrl("https://duckduckgo.com")
+        }
+        fun closeTab() {
+            val old = web
+            val i = tabs.indexOf(old)
+            tabs.remove(old)
+            holder.removeView(old)
+            old.destroy()
+            if (tabs.isEmpty()) newTab() else show(tabs[maxOf(0, i - 1)])
+        }
+        tabButton = button("▢") {
+            val names = tabs.map { (if (it == web) "● " else "") + (it.title ?: "New tab") }
+            android.app.AlertDialog.Builder(this).setTitle("Tabs")
+                .setItems(names.toTypedArray()) { _, i -> show(tabs[i]) }
+                .setPositiveButton("New tab") { _, _ -> newTab() }
+                .setNegativeButton("Close current") { _, _ -> closeTab() }
+                .show()
+        }
+        val bar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(blue)
+            setPadding(8, 12, 8, 12)
+            addView(button("‹") { if (web.canGoBack()) web.goBack() })
+            addView(button("›") { if (web.canGoForward()) web.goForward() })
+            addView(address, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            addView(button("↻") { web.reload() })
+            addView(button("⬇") { findVideos() })
+            addView(tabButton)
+            addView(mode)
+        }
+        column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(bar)
+            addView(progress, LayoutParams.MATCH_PARENT, 8)
+            addView(holder, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+        window.statusBarColor = blue
+        window.navigationBarColor = Color.BLACK
+        newTab()
+        root = FrameLayout(this).apply { addView(column) }
+        setContentView(root)
 
         PlayService.toggle = {
             web.evaluateJavascript(
@@ -186,7 +327,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         PlayService.toggle = null
         stopService(Intent(this, PlayService::class.java))
-        web.destroy()
+        tabs.forEach { it.destroy() }
         super.onDestroy()
     }
 }
