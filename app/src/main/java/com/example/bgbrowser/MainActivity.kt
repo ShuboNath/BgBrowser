@@ -73,16 +73,10 @@ class MainActivity : Activity() {
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
 
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
-    private fun isYouTube(url: String?): Boolean {
-        val h = Uri.parse(url ?: "").host ?: return false
-        return listOf("youtube.com", "youtu.be", "googlevideo.com", "youtube-nocookie.com")
-            .any { h == it || h.endsWith(".$it") }
-    }
 
     // Offers only the main video: playing first, then longest, then largest
     private fun findVideos() {
         val page = web.url
-        if (isYouTube(page)) return toast("Downloads are not supported on YouTube")
         val js = """(function(){
             var all=Array.from(document.querySelectorAll('video')).filter(function(v){return v.currentSrc&&v.offsetWidth>0});
             function score(v){return (v.paused?0:1e12)+(isFinite(v.duration)?v.duration:0)*1e6+v.offsetWidth*v.offsetHeight}
@@ -104,12 +98,12 @@ class MainActivity : Activity() {
                 val item = list!!.getJSONArray(i)
                 val url = item.getString(0)
                 val uri = Uri.parse(url)
-                if (uri.scheme == "https" && isMediaUrl(url) && !isYouTube(url) && !isBlocked(uri.host))
+                if (uri.scheme == "https" && isMediaUrl(url) && !isBlocked(uri.host))
                     found.putIfAbsent(url, item.getString(1))
             }
             seen[web]?.toList()?.forEach { url ->
                 val uri = Uri.parse(url)
-                if (uri.scheme == "https" && !isYouTube(url))
+                if (uri.scheme == "https")
                     found.putIfAbsent(url, (if (isStream(url)) "Stream: " else "Detected: ") + (uri.lastPathSegment ?: "video"))
             }
             downloadScreen(found, page)
@@ -132,7 +126,7 @@ class MainActivity : Activity() {
         }
         fun select(url: String) {
             val uri = Uri.parse(url)
-            if (uri.scheme != "https" || !isMediaUrl(url) || isYouTube(url) || isBlocked(uri.host))
+            if (uri.scheme != "https" || !isMediaUrl(url) || isBlocked(uri.host))
                 return toast("This address can't be downloaded. Use a direct https video address or HLS/DASH stream.")
             chosen = url
             player.stopPlayback()
@@ -174,8 +168,26 @@ class MainActivity : Activity() {
     }
 
     private fun download(url: String, page: String?) {
-        if (isStream(url)) return downloadStream(url, page)
-        val name = URLUtil.guessFileName(url, null, null)
+        val guess = URLUtil.guessFileName(url, null, null)
+        val ext = if (isStream(url)) "mp4" else guess.substringAfterLast('.', "mp4")
+        val input = EditText(this).apply {
+            setSingleLine()
+            setText(guess.substringBeforeLast('.'))
+            setSelectAllOnFocus(true)
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Name this video").setView(input)
+            .setPositiveButton("Download") { _, _ ->
+                val typed = input.text.toString().replace(Regex("[\\\\/:*?\"<>|%]"), "_").trim().take(100)
+                val name = (typed.ifEmpty { guess.substringBeforeLast('.') }) + "." + ext
+                if (isStream(url)) downloadStream(url, page, name) else downloadFile(url, page, name)
+            }
+            .setNegativeButton("Cancel", null).create()
+        dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dialog.show()
+        input.requestFocus()
+    }
+
+    private fun downloadFile(url: String, page: String?, name: String) {
         val request = DownloadManager.Request(Uri.parse(url))
             .setTitle(name)
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
@@ -188,9 +200,11 @@ class MainActivity : Activity() {
     }
 
     // HLS/DASH: join the stream into a private temp file, then publish it through MediaStore
-    private fun downloadStream(url: String, page: String?) {
-        val base = URLUtil.guessFileName(url, null, null).substringBeforeLast('.')
-        val name = "$base-${System.currentTimeMillis()}.mp4"
+    private fun downloadStream(url: String, page: String?, wanted: String) {
+        var name = wanted
+        var n = 2
+        val used = getSharedPreferences("jobs", MODE_PRIVATE)
+        while (used.contains(name)) name = wanted.removeSuffix(".mp4") + " (${n++}).mp4"
         val temp = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), name)
         fun clean(v: String) = v.replace("\r", "").replace("\n", "")
         // Some servers require an Origin that matches the Referer
@@ -305,7 +319,31 @@ class MainActivity : Activity() {
         prefs.edit().putString("tabs", urls.toString()).putInt("current", tabs.indexOf(web)).apply()
     }
 
+    private val idleHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var idleChecks = 0
+    private val idleCheck = object : Runnable {
+        override fun run() {
+            val playing = getSystemService(android.media.AudioManager::class.java).isMusicActive
+            idleChecks = if (playing || Jobs.running.isNotEmpty()) 0 else idleChecks + 1
+            if (idleChecks >= 2) {
+                tabs.forEach { it.onPause() }
+                tabs.firstOrNull()?.pauseTimers()
+                stopService(Intent(this@MainActivity, PlayService::class.java))
+            } else idleHandler.postDelayed(this, 30000)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        idleHandler.removeCallbacks(idleCheck)
+        tabs.forEach { it.onResume() }
+        tabs.firstOrNull()?.resumeTimers()
+        startForegroundService(Intent(this, PlayService::class.java))
+    }
+
     override fun onStop() {
+        idleChecks = 0
+        idleHandler.postDelayed(idleCheck, 30000)
         saveSession()
         CookieManager.getInstance().flush()
         super.onStop()
@@ -421,7 +459,55 @@ class MainActivity : Activity() {
         tab.settings.allowContentAccess = false
         tab.settings.setGeolocationEnabled(false)
         tab.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-        tab.webViewClient = object : WebViewClient() {
+                    var fx = 0f
+            var fy = 0f
+            tab.setOnTouchListener { v, e ->
+                fx = e.x / v.width
+                fy = e.y / v.height
+                false
+            }
+            fun menu(url: String, video: Boolean) {
+                val items = mutableListOf("Open in new tab", "Copy address")
+                if (video && isMediaUrl(url)) items.add("Download video")
+                AlertDialog.Builder(this).setTitle(url.take(80))
+                    .setItems(items.toTypedArray()) { _, i ->
+                        when (i) {
+                            0 -> { newTab(); web.loadUrl(url) }
+                            1 -> {
+                                getSystemService(android.content.ClipboardManager::class.java)
+                                    .setPrimaryClip(android.content.ClipData.newPlainText("address", url))
+                                toast("Copied")
+                            }
+                            else -> download(url, tab.url)
+                        }
+                    }.show()
+            }
+            tab.setOnLongClickListener {
+                val hit = tab.hitTestResult
+                when (hit.type) {
+                    WebView.HitTestResult.SRC_ANCHOR_TYPE -> { hit.extra?.let { menu(it, false) }; true }
+                    WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                        val message = android.os.Handler(android.os.Looper.getMainLooper()) { m ->
+                            m.data.getString("url")?.let { menu(it, false) }
+                            true
+                        }.obtainMessage()
+                        tab.requestFocusNodeHref(message)
+                        true
+                    }
+                    WebView.HitTestResult.EDIT_TEXT_TYPE -> false
+                    else -> {
+                        val js = "(function(){var e=document.elementsFromPoint($fx*innerWidth,$fy*innerHeight)" +
+                            ".find(function(x){return x.tagName=='VIDEO'});return e?e.currentSrc:''})()"
+                        tab.evaluateJavascript(js) { result ->
+                            val src = org.json.JSONTokener(result).nextValue() as? String ?: ""
+                            if (src.startsWith("https://")) menu(src, true)
+                            else if (src.isNotEmpty()) toast("This video has no address that can be copied")
+                        }
+                        false
+                    }
+                }
+            }
+            tab.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 if (!isBlocked(request.url.host)) {
                     if (isMediaUrl(request.url.toString()))
@@ -580,6 +666,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        idleHandler.removeCallbacks(idleCheck)
         PlayService.toggle = null
         stopService(Intent(this, PlayService::class.java))
         tabs.forEach { it.destroy() }
