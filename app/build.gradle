@@ -4,14 +4,19 @@ plugins {
 }
 android {
     namespace 'com.example.bgbrowser'
-    compileSdk 34
+    compileSdk 35
     defaultConfig {
         applicationId "com.example.bgbrowser"
         minSdk 26
         targetSdk 29
         versionCode 1
-        versionName "1.0"
+        versionName "1.1"
+        ndk { abiFilters "arm64-v8a" }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = '17' }
+}
+dependencies {
+    // Community-maintained FFmpegKit fork (includes HTTPS support)
+    implementation 'dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.7'
 }

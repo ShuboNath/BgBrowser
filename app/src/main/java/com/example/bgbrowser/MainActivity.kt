@@ -4,7 +4,9 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.os.Environment
+import android.content.ContentValues
 import android.content.Context
+import android.provider.MediaStore
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -17,6 +19,9 @@ import android.view.ViewGroup.LayoutParams
 import android.view.inputmethod.EditorInfo
 import android.webkit.*
 import android.widget.*
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.ReturnCode
+import java.io.File
 
 // Keeps the page "visible" when the screen turns off, so video is not paused.
 class BackgroundWebView(context: Context) : WebView(context) {
@@ -54,7 +59,8 @@ class MainActivity : Activity() {
     private val tabs = mutableListOf<WebView>()
     // Video files each tab has requested, including from embedded players
     private val seen = java.util.concurrent.ConcurrentHashMap<WebView, MutableSet<String>>()
-    private val videoFile = Regex("(?i).*\\.(mp4|webm|m4v)")
+    private val videoFile = Regex("(?i).*\\.(mp4|webm|m4v|m3u8|mpd)")
+    private fun isStream(url: String) = Regex("(?i).*\\.(m3u8|mpd)").matches(Uri.parse(url).path ?: "")
     private lateinit var root: FrameLayout
     private var fullView: View? = null
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
@@ -98,7 +104,7 @@ class MainActivity : Activity() {
             seen[web]?.toList()?.forEach { url ->
                 val uri = Uri.parse(url)
                 if (uri.scheme == "https" && !isYouTube(url))
-                    found.putIfAbsent(url, "Detected: " + uri.lastPathSegment)
+                    found.putIfAbsent(url, (if (isStream(url)) "Stream: " else "Detected: ") + uri.lastPathSegment)
             }
             downloadScreen(found, page)
         }
@@ -110,7 +116,7 @@ class MainActivity : Activity() {
         val urls = found.keys.toList()
         var chosen: String? = null
         val input = EditText(this).apply {
-            hint = "Paste a video file address"
+            hint = "Paste a video file or stream address"
             setSingleLine()
         }
         val player = VideoView(this)
@@ -121,8 +127,13 @@ class MainActivity : Activity() {
         fun select(url: String) {
             val uri = Uri.parse(url)
             if (uri.scheme != "https" || !videoFile.matches(uri.path ?: "") || isYouTube(url) || isBlocked(uri.host))
-                return toast("This address can't be downloaded. Use a direct https MP4, WebM or M4V address.")
+                return toast("This address can't be downloaded. Use a direct https MP4, WebM, M4V, M3U8 or MPD address.")
             chosen = url
+            if (uri.path?.endsWith(".mpd", true) == true) {
+                info.text = "DASH stream: no preview. It will be saved as MP4."
+                player.stopPlayback()
+                return
+            }
             info.text = "Loading preview…"
             player.stopPlayback()
             player.setVideoURI(uri, mapOf(
@@ -169,6 +180,7 @@ class MainActivity : Activity() {
     }
 
     private fun download(url: String, page: String?) {
+        if (isStream(url)) return downloadStream(url, page)
         val name = URLUtil.guessFileName(url, null, null)
         val request = DownloadManager.Request(Uri.parse(url))
             .setTitle(name)
@@ -181,20 +193,73 @@ class MainActivity : Activity() {
         toast("Download started")
     }
 
+    // HLS/DASH: join the stream into a private temp file, then publish it through MediaStore
+    private fun downloadStream(url: String, page: String?) {
+        val base = URLUtil.guessFileName(url, null, null).substringBeforeLast('.')
+        val name = "$base-${System.currentTimeMillis()}.mp4"
+        val temp = File(getExternalFilesDir(Environment.DIRECTORY_MOVIES), name)
+        fun clean(v: String) = v.replace("\r", "").replace("\n", "")
+        val headers = "Referer: ${clean(page ?: "")}\r\n" +
+            "Cookie: ${clean(CookieManager.getInstance().getCookie(url) ?: "")}\r\n"
+        // Each value is a separate argument, so a web address cannot add FFmpeg options.
+        // The protocol list stops a playlist from reading files on the phone.
+        val args = arrayOf(
+            "-protocol_whitelist", "https,tls,tcp,crypto",
+            "-user_agent", clean(web.settings.userAgentString),
+            "-headers", headers,
+            "-i", url, "-c", "copy", temp.absolutePath)
+        toast("Downloading stream. Keep the app open.")
+        FFmpegKit.executeWithArgumentsAsync(args) { session ->
+            var message = "Stream download failed"
+            if (ReturnCode.isSuccess(session.returnCode)) {
+                message = try { publish(temp, name); "Saved: $name" }
+                    catch (e: Exception) { "Downloaded, but kept in the app's own folder" }
+            } else temp.delete()
+            runOnUiThread { toast(message) }
+        }
+    }
+
+    private fun publish(file: File, name: String) {
+        if (android.os.Build.VERSION.SDK_INT < 29) error("Needs Android 10")
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, name)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/BG Browser Movies")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)!!
+        try {
+            contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+        } catch (e: Exception) {
+            contentResolver.delete(uri, null, null)
+            throw e
+        }
+        values.clear()
+        values.put(MediaStore.Video.Media.IS_PENDING, 0)
+        contentResolver.update(uri, values, null, null)
+        file.delete()
+        val saved = prefs.getStringSet("streams", emptySet())!! + "$uri|$name"
+        prefs.edit().putStringSet("streams", saved).apply()
+    }
+
     private fun showDownloads() {
         val manager = getSystemService(DownloadManager::class.java)
-        val items = mutableListOf<Pair<Long, String>>()
+        val items = mutableListOf<Pair<Uri, String>>()
         manager.query(DownloadManager.Query().setFilterByStatus(DownloadManager.STATUS_SUCCESSFUL)).use { c ->
-            while (c.moveToNext()) items.add(
-                c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID)) to
-                c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)))
+            while (c.moveToNext()) {
+                val uri = manager.getUriForDownloadedFile(
+                    c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID))) ?: continue
+                items.add(uri to c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)))
+            }
+        }
+        prefs.getStringSet("streams", emptySet())!!.forEach {
+            items.add(Uri.parse(it.substringBefore('|')) to it.substringAfter('|'))
         }
         if (items.isEmpty()) return toast("No finished downloads yet")
         AlertDialog.Builder(this).setTitle("My downloads")
             .setItems(items.map { it.second }.toTypedArray()) { _, i ->
-                val uri = manager.getUriForDownloadedFile(items[i].first) ?: return@setItems toast("File not found")
                 try {
-                    startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/*")
+                    startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(items[i].first, "video/*")
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
                 } catch (e: android.content.ActivityNotFoundException) { toast("No video player found") }
             }.show()
